@@ -1,0 +1,218 @@
+name: Build APK Tes DLMS
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Tulis kode aplikasi
+        run: |
+          mkdir -p app/src/main/java/com/fest/dlmstes
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'DlmsTes'
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.fest.dlmstes'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.fest.dlmstes'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.1'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.hardware.usb.host" />
+              <application android:label="Tes DLMS">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/fest/dlmstes/MainActivity.java <<'EOF'
+          package com.fest.dlmstes;
+
+          import android.app.Activity;
+          import android.app.PendingIntent;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.hardware.usb.UsbConstants;
+          import android.hardware.usb.UsbDevice;
+          import android.hardware.usb.UsbDeviceConnection;
+          import android.hardware.usb.UsbEndpoint;
+          import android.hardware.usb.UsbInterface;
+          import android.hardware.usb.UsbManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              // Paket salam: header AD 21 56, urutan, panjang (2 byte), isi FF F7, jumlah isi
+              private static final byte[] HELLO = {
+                  (byte) 0xAD, 0x21, 0x56, 0x02, 0x02, 0x00, (byte) 0xFF, (byte) 0xF7, (byte) 0xF6
+              };
+              private TextView log;
+              private volatile boolean busy;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setFitsSystemWindows(true);
+                  root.setPadding(32, 32, 32, 32);
+                  root.addView(button("TES KONEKSI", v -> test()));
+                  root.addView(button("SALIN LOG", v -> {
+                      ClipboardManager c = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                      c.setPrimaryClip(ClipData.newPlainText("log", log.getText()));
+                  }));
+                  log = new TextView(this);
+                  log.setTextIsSelectable(true);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(log);
+                  root.addView(scroll);
+                  setContentView(root);
+                  say("Matikan amplifier, colok DLMS lewat OTG, lalu tekan TES KONEKSI.");
+              }
+
+              private Button button(String text, View.OnClickListener action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(action);
+                  return b;
+              }
+
+              private void say(String s) {
+                  runOnUiThread(() -> log.append(s + "\n"));
+              }
+
+              private void test() {
+                  if (busy) return;
+                  UsbManager usb = (UsbManager) getSystemService(Context.USB_SERVICE);
+                  UsbDevice found = null;
+                  for (UsbDevice d : usb.getDeviceList().values()) {
+                      say(String.format("USB terdeteksi: %04X:%04X", d.getVendorId(), d.getProductId()));
+                      if (d.getVendorId() == 0x1A86) found = d;
+                  }
+                  if (found == null) {
+                      say("Chip CH340/CH341 tidak ditemukan. Cek kabel dan pengaturan OTG.");
+                      return;
+                  }
+                  if (!usb.hasPermission(found)) {
+                      Intent i = new Intent("com.fest.dlmstes.USB").setPackage(getPackageName());
+                      int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+                      usb.requestPermission(found, PendingIntent.getBroadcast(this, 0, i, flags));
+                      say("Pilih OK untuk izin USB, lalu tekan TES KONEKSI lagi.");
+                      return;
+                  }
+                  final UsbDevice device = found;
+                  busy = true;
+                  new Thread(() -> {
+                      try {
+                          talk(usb, device);
+                      } catch (Exception e) {
+                          say("Gagal: " + e.getMessage());
+                      } finally {
+                          busy = false;
+                      }
+                  }).start();
+              }
+
+              private void talk(UsbManager usb, UsbDevice device) throws Exception {
+                  UsbInterface itf = device.getInterface(0);
+                  UsbEndpoint in = null, out = null;
+                  for (int i = 0; i < itf.getEndpointCount(); i++) {
+                      UsbEndpoint e = itf.getEndpoint(i);
+                      if (e.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK) continue;
+                      if (e.getDirection() == UsbConstants.USB_DIR_IN) in = e;
+                      else out = e;
+                  }
+                  if (in == null || out == null) throw new Exception("jalur data USB tidak ada");
+                  UsbDeviceConnection c = usb.openDevice(device);
+                  if (c == null) throw new Exception("USB tidak bisa dibuka");
+                  try {
+                      if (!c.claimInterface(itf, true)) throw new Exception("USB sedang dipakai");
+                      // Setel CH340 ke 115200 8N1
+                      control(c, 0xA1, 0, 0);
+                      control(c, 0x9A, 0x1312, 0xCC83);
+                      control(c, 0x9A, 0x0F2C, 0x0008);
+                      control(c, 0x9A, 0x2518, 0x00C3);
+                      control(c, 0xA4, 0xFFFF, 0);
+
+                      byte[] buf = new byte[in.getMaxPacketSize()];
+                      while (c.bulkTransfer(in, buf, buf.length, 50) > 0) { }
+
+                      say("Kirim : " + hex(HELLO, HELLO.length));
+                      if (c.bulkTransfer(out, HELLO, HELLO.length, 1000) != HELLO.length)
+                          throw new Exception("data gagal dikirim");
+
+                      int total = 0;
+                      long end = System.currentTimeMillis() + 3000;
+                      while (System.currentTimeMillis() < end) {
+                          int n = c.bulkTransfer(in, buf, buf.length, 200);
+                          if (n > 0) {
+                              say("Terima: " + hex(buf, n));
+                              total += n;
+                          }
+                      }
+                      say(total == 0 ? "Tidak ada balasan." : "Selesai, " + total + " byte diterima.");
+                  } finally {
+                      c.releaseInterface(itf);
+                      c.close();
+                  }
+              }
+
+              private void control(UsbDeviceConnection c, int request, int value, int index) throws Exception {
+                  int type = UsbConstants.USB_TYPE_VENDOR | UsbConstants.USB_DIR_OUT;
+                  if (c.controlTransfer(type, request, value, index, null, 0, 1000) < 0)
+                      throw new Exception("setelan serial ditolak");
+              }
+
+              private static String hex(byte[] data, int n) {
+                  StringBuilder s = new StringBuilder();
+                  for (int i = 0; i < n; i++) s.append(String.format("%02X ", data[i] & 0xFF));
+                  return s.toString().trim();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tes-DLMS-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
